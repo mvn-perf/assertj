@@ -1,0 +1,80 @@
+name: AssertJ mvn-lens performance experiment
+
+on:
+  push:
+    branches: [perf/assertj-c2-20261227]
+    paths:
+      - .github/workflows/performance-experiment.yml
+      - scripts/performance-experiment.py
+      - scripts/SummarizeJfr.java
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Experiment suite
+        type: choice
+        options: [screen, confirm]
+        default: screen
+      candidate:
+        description: Variant to confirm, or comma-separated variants to combine
+        type: string
+        default: c1-maven
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Paired block ${{ matrix.block }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        block: [1, 2, 3]
+    steps:
+      - name: Check out the fixed AssertJ source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 5251a1962fb8d77352e13123610a772111b4d132
+          persist-credentials: false
+
+      - name: Check out the experiment harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: experiment-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/performance-experiment.py
+            /scripts/SummarizeJfr.java
+            /.github/workflows/performance-experiment.yml
+
+      - name: Set up the CI Java distribution
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: zulu
+          java-version: '25'
+
+      - name: Run fresh-JVM clean builds
+        env:
+          EXPERIMENT_BLOCK: ${{ matrix.block }}
+          EXPERIMENT_SUITE: ${{ inputs.suite || 'screen' }}
+          EXPERIMENT_CANDIDATE: ${{ inputs.candidate || 'c1-maven' }}
+        run: |
+          python experiment-tools/scripts/performance-experiment.py \
+            --block "$EXPERIMENT_BLOCK" \
+            --suite "$EXPERIMENT_SUITE" \
+            --candidate "$EXPERIMENT_CANDIDATE" \
+            --output "$RUNNER_TEMP/assertj-performance-results"
+
+      - name: Preserve measurements, logs, dashboards and recordings
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: assertj-${{ inputs.suite || 'screen' }}-block-${{ matrix.block }}
+          path: ${{ runner.temp }}/assertj-performance-results
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 30
