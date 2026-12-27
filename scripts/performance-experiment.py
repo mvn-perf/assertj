@@ -1,6 +1,7 @@
 import argparse
 import collections
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 
 
 SOURCE_SHA = "5251a1962fb8d77352e13123610a772111b4d132"
@@ -185,10 +187,12 @@ def main():
         encoding="utf-8",
     )
     url = (
-        f"https://raw.githubusercontent.com/mvn-perf/mvn-lens/{PROFILER_SHA}/"
-        "mvn-lens-jfr/mvn-lens-jfr-control/src/main/resources/mvnlens.jfc"
+        "https://repo.maven.apache.org/maven2/io/github/mvn-perf/mvn-lens-jfr-control/"
+        f"{PROFILER_VERSION}/mvn-lens-jfr-control-{PROFILER_VERSION}.jar"
     )
-    source_settings = urllib.request.urlopen(url, timeout=60).read()
+    settings_artifact = urllib.request.urlopen(url, timeout=60).read()
+    with zipfile.ZipFile(io.BytesIO(settings_artifact)) as artifact:
+        source_settings = artifact.read("mvnlens.jfc")
     configuration = ET.fromstring(source_settings)
     for setting in configuration.findall("./event[@name='jdk.Compilation']/setting[@name='threshold']"):
         setting.text = "0 ms"
@@ -200,6 +204,8 @@ def main():
         "harnessSha": os.environ.get("GITHUB_SHA"),
         "profilerVersion": PROFILER_VERSION,
         "profilerSha": PROFILER_SHA,
+        "profilerSettingsArtifact": url,
+        "profilerSettingsArtifactSha256": hashlib.sha256(settings_artifact).hexdigest(),
         "stockJfcSha256": hashlib.sha256(source_settings).hexdigest(),
         "experimentJfcSha256": hashlib.sha256(settings.read_bytes()).hexdigest(),
         "block": args.block,
