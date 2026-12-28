@@ -1,23 +1,21 @@
 name: AssertJ mvn-lens performance experiment
 
 on:
-  push:
-    branches: [perf/assertj-c2-20261227]
-    paths:
-      - .github/workflows/performance-experiment.yml
-      - scripts/performance-experiment.py
-      - scripts/SummarizeJfr.java
   workflow_dispatch:
     inputs:
       suite:
         description: Experiment suite
         type: choice
-        options: [screen, confirm, parallel]
-        default: parallel
+        options: [screen, confirm, parallel, test-screen, followup]
+        default: test-screen
       candidate:
         description: Variant to confirm, or comma-separated variants to combine
         type: string
         default: c1-children
+      treatments:
+        description: Follow-up treatments separated by semicolons; combine variants with commas
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -60,20 +58,22 @@ jobs:
       - name: Run fresh-JVM clean builds
         env:
           EXPERIMENT_BLOCK: ${{ matrix.block }}
-          EXPERIMENT_SUITE: ${{ inputs.suite || 'parallel' }}
+          EXPERIMENT_SUITE: ${{ inputs.suite || 'test-screen' }}
           EXPERIMENT_CANDIDATE: ${{ inputs.candidate || 'c1-children' }}
+          EXPERIMENT_TREATMENTS: ${{ inputs.treatments }}
         run: |
           python experiment-tools/scripts/performance-experiment.py \
             --block "$EXPERIMENT_BLOCK" \
             --suite "$EXPERIMENT_SUITE" \
             --candidate "$EXPERIMENT_CANDIDATE" \
+            --treatments "$EXPERIMENT_TREATMENTS" \
             --output "$RUNNER_TEMP/assertj-performance-results"
 
       - name: Preserve measurements, logs, dashboards and recordings
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: assertj-${{ inputs.suite || 'parallel' }}-block-${{ matrix.block }}
+          name: assertj-${{ inputs.suite || 'test-screen' }}-block-${{ matrix.block }}
           path: ${{ runner.temp }}/assertj-performance-results
           if-no-files-found: error
           compression-level: 6

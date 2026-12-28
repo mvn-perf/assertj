@@ -34,6 +34,47 @@ VARIANTS = {
     "forks-2": ({}, ["-DforkCount=2"]),
     "parallel-gc": ({"JAVA_TOOL_OPTIONS": "-XX:+UseParallelGC"}, []),
 }
+SCREEN_VARIANTS = [name for name in VARIANTS if name != "baseline"]
+
+
+def parallel_test_arguments(threads, methods=False):
+    prefix = "-Djunit.jupiter.execution.parallel."
+    return [
+        prefix + "enabled=true",
+        prefix + f"mode.default={'concurrent' if methods else 'same_thread'}",
+        prefix + f"mode.classes.default={'same_thread' if methods else 'concurrent'}",
+        prefix + "config.strategy=fixed",
+        prefix + f"config.fixed.parallelism={threads}",
+        prefix + f"config.fixed.max-pool-size={threads}",
+        prefix + "config.fixed.saturate=true",
+    ]
+
+
+VARIANTS.update({
+    "junit-classes-2": ({}, parallel_test_arguments(2)),
+    "junit-classes-4": ({}, parallel_test_arguments(4)),
+    "junit-methods-2": ({}, parallel_test_arguments(2, methods=True)),
+    "serial-gc-children": (
+        {
+            "JAVA_TOOL_OPTIONS": "-XX:+UseSerialGC",
+            "MAVEN_OPTS": "-XX:-UseSerialGC -XX:+UseG1GC",
+        },
+        [],
+    ),
+    "heap-512m-2g": ({"JAVA_TOOL_OPTIONS": "-Xms512m -Xmx2g"}, []),
+})
+FOLLOWUP_TREATMENTS = [
+    "junit-classes-2",
+    "junit-classes-4",
+    "junit-methods-2",
+    "c1-children",
+    "c1-children,forks-2",
+    "c1-children,reactor-1c",
+    "c1-children,reactor-1c,forks-2",
+    "parallel-gc",
+    "serial-gc-children",
+    "heap-512m-2g",
+]
 
 
 def capture(command):
@@ -57,6 +98,7 @@ def java_processes():
 def tests(root, started):
     totals = collections.Counter()
     suites = []
+    failed_cases = []
     for directory in ("surefire-reports", "failsafe-reports"):
         for report in sorted(root.glob(f"**/target/{directory}/TEST-*.xml")):
             if report.stat().st_mtime < started:
@@ -65,12 +107,23 @@ def tests(root, started):
             counts = {key: int(suite.get(key, "0")) for key in ("tests", "failures", "errors", "skipped")}
             totals.update(counts)
             suites.append({"path": str(report.relative_to(root)), **counts})
+            for case in suite.findall(".//testcase"):
+                for failure in list(case.findall("failure")) + list(case.findall("error")):
+                    failed_cases.append({
+                        "suite": str(report.relative_to(root)),
+                        "class": case.get("classname"),
+                        "test": case.get("name"),
+                        "type": failure.get("type"),
+                        "message": (failure.get("message") or "")[:4000],
+                        "stackTrace": (failure.text or "")[:16000],
+                    })
     identities = "\n".join(f"{row['path']}:{row['tests']}" for row in suites)
     return {
         **dict(totals),
         "suites": len(suites),
         "suiteCountSha256": hashlib.sha256(identities.encode()).hexdigest(),
         "bySuite": suites,
+        "failedCases": failed_cases,
     }
 
 
@@ -107,9 +160,24 @@ def measure(root, output, label, names, repository, settings, offline=True, prof
     before = java_processes()
     started = time.time()
     monotonic = time.perf_counter()
+    timed_out = False
     with (destination / "maven.log").open("w", encoding="utf-8") as log:
-        process = subprocess.run(command, cwd=root, env=environment, stdout=log, stderr=subprocess.STDOUT)
+        process = subprocess.Popen(
+            command, cwd=root, env=environment, stdout=log,
+            stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        try:
+            process.wait(timeout=600)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
     external_seconds = time.perf_counter() - monotonic
+    exit_code = 124 if timed_out else process.returncode
     after = java_processes()
     test_results = tests(root, started)
     write_json(destination / "tests.json", test_results)
@@ -122,8 +190,12 @@ def measure(root, output, label, names, repository, settings, offline=True, prof
         "environmentOverrides": overrides,
         "startEpochSeconds": started,
         "externalWallSeconds": external_seconds,
-        "exitCode": process.returncode,
-        "tests": {key: value for key, value in test_results.items() if key != "bySuite"},
+        "exitCode": exit_code,
+        "timedOut": timed_out,
+        "tests": {
+            key: value for key, value in test_results.items()
+            if key not in ("bySuite", "failedCases")
+        },
         "javaProcessesBefore": before,
         "javaProcessesAfter": after,
         "stoppedKotlinDaemonPids": [],
@@ -150,7 +222,7 @@ def measure(root, output, label, names, repository, settings, offline=True, prof
             measurement["stoppedKotlinDaemonPids"].append(pid)
     write_json(destination / "measurement.json", measurement)
     print(
-        f"{label}: exit={process.returncode}, wall={external_seconds:.3f}s, "
+        f"{label}: exit={exit_code}, wall={external_seconds:.3f}s, "
         f"tests={test_results.get('tests', 0)}, failures={test_results.get('failures', 0)}, "
         f"errors={test_results.get('errors', 0)}",
         flush=True,
@@ -163,9 +235,9 @@ def measure(root, output, label, names, repository, settings, offline=True, prof
             capture_output=True, text=True, check=True,
         )
         (destination / "jfr-summary.json").write_text(result.stdout, encoding="utf-8")
-    if process.returncode:
+    if exit_code:
         print("\n".join(log_text.splitlines()[-90:]), flush=True)
-    if profiled and process.returncode == 0 and not model_path.exists():
+    if profiled and exit_code == 0 and not model_path.exists():
         raise RuntimeError(f"No mvn-lens model for successful build {label}")
     return measurement
 
@@ -197,21 +269,34 @@ def add_reactor_dependency(root, output):
         "originalSha256": hashlib.sha256(before.encode()).hexdigest(),
         "patchedSha256": hashlib.sha256(after.encode()).hexdigest(),
         "reason": "Declare the existing transitive AssertJ test dependency as a reactor ordering edge.",
-        "appliedTo": "Every sample in the parallel suite, including its baselines.",
+        "appliedTo": "Every sample in this suite, including its baselines.",
     }
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--block", type=int, required=True)
-    parser.add_argument("--suite", choices=["screen", "confirm", "parallel"], default="screen")
+    parser.add_argument(
+        "--suite", choices=["screen", "confirm", "parallel", "test-screen", "followup"], default="screen"
+    )
     parser.add_argument("--candidate", default="c1-children")
+    parser.add_argument("--treatments", default="")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     root = Path.cwd()
     output = args.output.resolve()
     output.mkdir(parents=True)
-    source_patches = [add_reactor_dependency(root, output)] if args.suite == "parallel" else []
+    source_patches = (
+        [add_reactor_dependency(root, output)]
+        if args.suite in ("parallel", "test-screen", "followup") else []
+    )
+    treatments = [value.strip() for value in args.treatments.split(";") if value.strip()]
+    if args.suite == "followup" and (not treatments or len(treatments) != len(set(treatments))):
+        raise ValueError("Follow-up requires distinct semicolon-separated treatments")
+    for treatment in treatments:
+        if "baseline" in treatment.split(","):
+            raise ValueError("Baselines are supplied by the harness, not as treatments")
+        combine(treatment)
     repository = Path(os.environ["RUNNER_TEMP"]) / "assertj-benchmark-m2"
     if repository.exists():
         raise RuntimeError("The benchmark requires a fresh, isolated dependency repository")
@@ -263,13 +348,14 @@ def main():
     results.append(cold)
     if cold["exitCode"]:
         raise RuntimeError("The cold baseline must pass before comparing optimizations")
-    if args.suite == "screen":
-        order = [name for name in VARIANTS if name != "baseline"]
-        random.Random(20261227 + args.block).shuffle(order)
+    if args.suite in ("screen", "test-screen"):
+        order = list(SCREEN_VARIANTS if args.suite == "screen" else FOLLOWUP_TREATMENTS)
+        random.Random((20261227 if args.suite == "screen" else 20261228) + args.block).shuffle(order)
         order = ["baseline-start", *order, "baseline-end"]
         write_json(output / "order.json", order)
-        for label in order:
-            variant = "baseline" if label.startswith("baseline-") else label
+        for name in order:
+            variant = "baseline" if name.startswith("baseline-") else name
+            label = name.replace(",", "__")
             results.append(measure(root, output, label, variant, repository, settings))
     else:
         if args.suite == "parallel":
@@ -278,6 +364,12 @@ def main():
                 ("reactor", "reactor-1c"),
                 ("combined", "c1-children,reactor-1c"),
             ]
+        elif args.suite == "followup":
+            order = [("baseline", "baseline")] + [
+                (treatment.replace(",", "__"), treatment) for treatment in treatments
+            ]
+            offset = (args.block - 1) % len(order)
+            order = order[offset:] + order[:offset]
         else:
             order = [("baseline", "baseline"), ("candidate", args.candidate)]
         if args.block % 2 == 0:
@@ -289,12 +381,16 @@ def main():
             results.append(
                 measure(root, output, f"unprofiled-{label}", variant, repository, settings, profiled=False)
             )
+    baseline_tests = cold["tests"]
+    for result in results:
+        result["testCountsMatchBaseline"] = result["tests"] == baseline_tests
+        result["timingEligible"] = result["exitCode"] == 0 and result["testCountsMatchBaseline"]
+        write_json(output / result["label"] / "measurement.json", result)
     write_json(output / "measurements.json", results)
     if any(row["exitCode"] for row in results):
         raise RuntimeError("At least one variant failed; its timing is not a valid optimization result")
-    baseline_tests = cold["tests"]
     for result in results:
-        if result["tests"] != baseline_tests:
+        if not result["testCountsMatchBaseline"]:
             raise RuntimeError(f"Test coverage/counts changed in {result['label']}")
 
 
