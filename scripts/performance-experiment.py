@@ -1,5 +1,6 @@
 import argparse
 import collections
+import difflib
 import hashlib
 import io
 import json
@@ -53,11 +54,13 @@ def java_processes():
     return processes
 
 
-def tests(root):
+def tests(root, started):
     totals = collections.Counter()
     suites = []
     for directory in ("surefire-reports", "failsafe-reports"):
         for report in sorted(root.glob(f"**/target/{directory}/TEST-*.xml")):
+            if report.stat().st_mtime < started:
+                continue
             suite = ET.parse(report).getroot()
             counts = {key: int(suite.get(key, "0")) for key in ("tests", "failures", "errors", "skipped")}
             totals.update(counts)
@@ -108,7 +111,7 @@ def measure(root, output, label, names, repository, settings, offline=True, prof
         process = subprocess.run(command, cwd=root, env=environment, stdout=log, stderr=subprocess.STDOUT)
     external_seconds = time.perf_counter() - monotonic
     after = java_processes()
-    test_results = tests(root)
+    test_results = tests(root, started)
     write_json(destination / "tests.json", test_results)
     measurement = {
         "label": label,
@@ -167,16 +170,48 @@ def measure(root, output, label, names, repository, settings, offline=True, prof
     return measurement
 
 
+def add_reactor_dependency(root, output):
+    relative = "assertj-tests/assertj-integration-tests/assertj-core-spring-boot/pom.xml"
+    pom = root / relative
+    before = pom.read_text(encoding="utf-8")
+    dependency = (
+        "  <dependencies>\n"
+        "    <dependency>\n"
+        "      <groupId>org.assertj</groupId>\n"
+        "      <artifactId>assertj-core</artifactId>\n"
+        "      <scope>test</scope>\n"
+        "    </dependency>"
+    )
+    after, count = re.subn(r"(?m)^  <dependencies>$", dependency, before, count=1)
+    if count != 1:
+        raise RuntimeError("Could not locate the Spring Boot module's direct dependencies")
+    ET.fromstring(after)
+    pom.write_text(after, encoding="utf-8")
+    patch = "".join(difflib.unified_diff(
+        before.splitlines(keepends=True), after.splitlines(keepends=True),
+        fromfile=f"a/{relative}", tofile=f"b/{relative}",
+    ))
+    (output / "spring-boot-reactor-edge.patch").write_text(patch, encoding="utf-8")
+    return {
+        "path": relative,
+        "originalSha256": hashlib.sha256(before.encode()).hexdigest(),
+        "patchedSha256": hashlib.sha256(after.encode()).hexdigest(),
+        "reason": "Declare the existing transitive AssertJ test dependency as a reactor ordering edge.",
+        "appliedTo": "Every sample in the parallel suite, including its baselines.",
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--block", type=int, required=True)
-    parser.add_argument("--suite", choices=["screen", "confirm"], default="screen")
-    parser.add_argument("--candidate", default="c1-maven")
+    parser.add_argument("--suite", choices=["screen", "confirm", "parallel"], default="screen")
+    parser.add_argument("--candidate", default="c1-children")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     root = Path.cwd()
     output = args.output.resolve()
     output.mkdir(parents=True)
+    source_patches = [add_reactor_dependency(root, output)] if args.suite == "parallel" else []
     repository = Path(os.environ["RUNNER_TEMP"]) / "assertj-benchmark-m2"
     if repository.exists():
         raise RuntimeError("The benchmark requires a fresh, isolated dependency repository")
@@ -206,6 +241,7 @@ def main():
         "profilerSha": PROFILER_SHA,
         "profilerSettingsArtifact": url,
         "profilerSettingsArtifactSha256": hashlib.sha256(settings_artifact).hexdigest(),
+        "sourcePatches": source_patches,
         "stockJfcSha256": hashlib.sha256(source_settings).hexdigest(),
         "experimentJfcSha256": hashlib.sha256(settings.read_bytes()).hexdigest(),
         "block": args.block,
@@ -236,7 +272,14 @@ def main():
             variant = "baseline" if label.startswith("baseline-") else label
             results.append(measure(root, output, label, variant, repository, settings))
     else:
-        order = [("baseline", "baseline"), ("candidate", args.candidate)]
+        if args.suite == "parallel":
+            order = [
+                ("baseline", "baseline"),
+                ("reactor", "reactor-1c"),
+                ("combined", "c1-children,reactor-1c"),
+            ]
+        else:
+            order = [("baseline", "baseline"), ("candidate", args.candidate)]
         if args.block % 2 == 0:
             order.reverse()
         write_json(output / "order.json", order)

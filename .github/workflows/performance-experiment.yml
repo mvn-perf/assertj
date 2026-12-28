@@ -12,12 +12,12 @@ on:
       suite:
         description: Experiment suite
         type: choice
-        options: [screen, confirm]
-        default: screen
+        options: [screen, confirm, parallel]
+        default: parallel
       candidate:
         description: Variant to confirm, or comma-separated variants to combine
         type: string
-        default: c1-maven
+        default: c1-children
 
 permissions:
   contents: read
@@ -60,8 +60,8 @@ jobs:
       - name: Run fresh-JVM clean builds
         env:
           EXPERIMENT_BLOCK: ${{ matrix.block }}
-          EXPERIMENT_SUITE: ${{ inputs.suite || 'screen' }}
-          EXPERIMENT_CANDIDATE: ${{ inputs.candidate || 'c1-maven' }}
+          EXPERIMENT_SUITE: ${{ inputs.suite || 'parallel' }}
+          EXPERIMENT_CANDIDATE: ${{ inputs.candidate || 'c1-children' }}
         run: |
           python experiment-tools/scripts/performance-experiment.py \
             --block "$EXPERIMENT_BLOCK" \
@@ -73,7 +73,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: assertj-${{ inputs.suite || 'screen' }}-block-${{ matrix.block }}
+          name: assertj-${{ inputs.suite || 'parallel' }}-block-${{ matrix.block }}
           path: ${{ runner.temp }}/assertj-performance-results
           if-no-files-found: error
           compression-level: 6
