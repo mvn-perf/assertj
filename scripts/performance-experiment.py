@@ -51,6 +51,8 @@ def parallel_test_arguments(threads, methods=False):
 
 
 VARIANTS.update({
+    "reactor-2": ({}, ["-T2"]),
+    "forks-2-isolated": ({}, ["-Pbenchmark-fork-isolation", "-DforkCount=2"]),
     "junit-classes-2": ({}, parallel_test_arguments(2)),
     "junit-classes-4": ({}, parallel_test_arguments(4)),
     "junit-methods-2": ({}, parallel_test_arguments(2, methods=True)),
@@ -273,6 +275,50 @@ def add_reactor_dependency(root, output):
     }
 
 
+def add_fork_isolation(root, output):
+    pom = root / "pom.xml"
+    before = pom.read_text(encoding="utf-8")
+    profile = """    <profile>
+      <id>benchmark-fork-isolation</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-surefire-plugin</artifactId>
+            <configuration>
+              <workingDirectory>${project.build.directory}/test-fork-${surefire.forkNumber}</workingDirectory>
+            </configuration>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-failsafe-plugin</artifactId>
+            <configuration>
+              <workingDirectory>${project.build.directory}/test-fork-${surefire.forkNumber}</workingDirectory>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+"""
+    after, count = re.subn(r"(?m)^  </profiles>$", profile + "  </profiles>", before, count=1)
+    if count != 1:
+        raise RuntimeError("Could not locate the root POM profiles")
+    ET.fromstring(after)
+    pom.write_text(after, encoding="utf-8")
+    patch = "".join(difflib.unified_diff(
+        before.splitlines(keepends=True), after.splitlines(keepends=True),
+        fromfile="a/pom.xml", tofile="b/pom.xml",
+    ))
+    (output / "fork-working-directory.patch").write_text(patch, encoding="utf-8")
+    return {
+        "path": "pom.xml",
+        "originalSha256": hashlib.sha256(before.encode()).hexdigest(),
+        "patchedSha256": hashlib.sha256(after.encode()).hexdigest(),
+        "reason": "Separate each fork's working directory so relative filesystem fixtures do not collide.",
+        "appliedTo": "Profile declared for every sample; active only for forks-2-isolated treatments.",
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--block", type=int, required=True)
@@ -297,6 +343,8 @@ def main():
         if "baseline" in treatment.split(","):
             raise ValueError("Baselines are supplied by the harness, not as treatments")
         combine(treatment)
+    if any("forks-2-isolated" in treatment.split(",") for treatment in treatments + [args.candidate]):
+        source_patches.append(add_fork_isolation(root, output))
     repository = Path(os.environ["RUNNER_TEMP"]) / "assertj-benchmark-m2"
     if repository.exists():
         raise RuntimeError("The benchmark requires a fresh, isolated dependency repository")
